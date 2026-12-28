@@ -1033,7 +1033,7 @@
       };
     }
 
-    function loadState() {
+        function loadState() {
       var raw = safeGetItem(STORAGE_KEY);
       if (!raw) return getDefaultState();
       try {
@@ -1105,7 +1105,6 @@
     }
     function sameData(data) {
       var a = Object.assign({}, data), b = Object.assign({}, state);
-      delete a.chartFund; delete b.chartFund;
       return JSON.stringify(a) === JSON.stringify(b);
     }
     function synced(version) {
@@ -1464,4 +1463,611 @@
     function renderInvestmentsTab() {
       document.getElementById("inPvdPrior").value = state.investments.pvdPrior;
       document.getElementById("pvdGrandTotal").textContent = fmtTHB(pvdTotal());
-      render
+      renderFunds();
+      document.getElementById("inPvdEmp").value = state.investments.pvdYtdEmp;
+      document.getElementById("inPvdCo").value = state.investments.pvdYtdCo;
+      document.getElementById("pvdYtdTotal").textContent = fmtTHB(numVal(state.investments.pvdYtdEmp) + numVal(state.investments.pvdYtdCo));
+
+      document.getElementById("inFundsAmt").value = state.investments.fundsAmount;
+      document.getElementById("btnFundsPaused").classList.toggle("active", !state.investments.fundsActive);
+      document.getElementById("btnFundsActive").classList.toggle("active", state.investments.fundsActive);
+      var fb = document.getElementById("fundsBadge");
+      fb.textContent = state.investments.fundsActive ? "Active" : "Paused";
+      fb.className = "badge " + (state.investments.fundsActive ? "badge-green" : "badge-amber");
+
+    }
+
+    function renderDueDatesTab() {
+      var t = calcTotals();
+      var items = [{ id: "d_sal", day: "28th", title: "Salary (Payday)", sub: "Start of cycle", amt: t.netPay, type: "income" }];
+      state.fixedExpenses.forEach(function (f, i) {
+        if (numVal(f.amount) > 0) items.push({ id: "d_fix" + i, day: "28th–1st", title: f.label, sub: "Fixed / sinking", amt: -numVal(f.amount), type: "fixed" });
+      });
+      state.debts.slice().sort(function (p, q) { return parseInt(p.due, 10) - parseInt(q.due, 10); }).forEach(function (d) {
+        if (numVal(d.balance) > 0) items.push({ id: "d_" + d.id, day: d.due, title: d.name, sub: "Minimum payment", amt: -Math.min(numVal(d.min), numVal(d.balance)), type: "debt" });
+      });
+
+      var checkable = items.filter(function (x) { return x.type !== "income"; });
+      var paidCount = checkable.filter(function (x) { return !!state.dueChecks[x.id]; }).length;
+      document.getElementById("dueProgressBadge").textContent = paidCount + " / " + checkable.length + " Paid";
+
+      var wrap = document.getElementById("dueTimelineList");
+      wrap.innerHTML = "";
+      for (var i = 0; i < items.length; i++) {
+        var it = items[i];
+        var isInc = it.type === "income";
+        var isPaid = !!state.dueChecks[it.id];
+        var div = document.createElement("div");
+        div.className = "timeline-item" + (isInc ? " income" : "") + (isPaid ? " paid" : "");
+        div.innerHTML =
+          (isInc
+            ? '<div style="width:20px; text-align:center; font-size:16px;">💰</div>'
+            : '<input type="checkbox" class="tl-check" ' + (isPaid ? "checked" : "") + ' onchange="toggleDueCheck(\'' + it.id + '\', this.checked)" />') +
+          '<div class="timeline-date">' + esc(it.day) + '</div>' +
+          '<div class="tl-body">' +
+            '<div class="tl-title">' + esc(it.title) + '</div>' +
+            '<div class="tl-sub">' + esc(it.sub) + '</div>' +
+          '</div>' +
+          '<div class="tl-amount ' + (isInc ? "text-success" : "") + '">' + fmtTHB(it.amt, isInc) + '</div>';
+        wrap.appendChild(div);
+      }
+    }
+
+    function renderAll() {
+      try {
+        renderSummary();
+        populateAccountSelects();
+        renderCashTab();
+        renderIncomeTab();
+        renderDebtsTab();
+        renderInvestmentsTab();
+        renderDueDatesTab();
+        renderForecastTab();
+      } catch (e) {
+        console.error("Render error:", e);
+      }
+    }
+
+    /* ============================================================
+       TAB 6: FORECAST & SIMULATOR LOGIC (Safe Sandbox)
+       ============================================================ */
+    var simState = { income: 0, lump: 0, shopping: 0, social: 0, food: 0, rent: 0, invest: 0, horizon: 24 };
+
+    function getMonthLabel(offset) {
+      var names = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+      var d = new Date(2027, 0 + offset, 1);
+      return names[d.getMonth()] + " " + d.getFullYear();
+    }
+
+    function sumAmounts(list) {
+      return list.reduce(function (n, e) { return n + numVal(e.amount); }, 0);
+    }
+
+    function simulatePath(cfg, minOnly) {
+      var debts = state.debts.map(function (d) {
+        return { id: d.id, apr: numVal(d.apr) / 100, bal: Math.max(0, numVal(d.balance)), min: numVal(d.min) };
+      });
+      var order = debts.slice().sort(function (p, q) {
+        return state.strategy === "avalanche" ? (q.apr - p.apr) || (p.bal - q.bal) : p.bal - q.bal;
+      });
+      var remLump = minOnly ? 0 : cfg.lump;
+      order.forEach(function (d) { var pay = Math.min(d.bal, remLump); d.bal -= pay; remLump -= pay; });
+
+      var baseFixedOther = sumAmounts(state.fixedExpenses.slice(1));
+      var baseVarOther = sumAmounts(state.variableExpenses.slice(3));
+      var livingCost = cfg.rent + cfg.food + cfg.shopping + cfg.social + baseFixedOther + baseVarOther;
+      var t = calcTotals();
+      var savings = t.liquidTotal;
+      var totalInterest = 0;
+      var milestones = {};
+      var ccFreeMonth = null;
+      var rows = [];
+
+      for (var m = 1; m <= cfg.horizon; m++) {
+        var interestThisMonth = 0;
+        for (var a = 0; a < debts.length; a++) {
+          if (debts[a].bal > 0) {
+            var mi = debts[a].bal * (debts[a].apr / 12);
+            debts[a].bal += mi;
+            interestThisMonth += mi;
+          }
+        }
+        totalInterest += interestThisMonth;
+
+        var availForDebtAndSave = Math.max(0, cfg.income - livingCost - cfg.invest);
+        var paidThisMonth = 0;
+
+        for (var b = 0; b < debts.length; b++) {
+          if (debts[b].bal > 0) {
+            var req = Math.min(debts[b].bal, debts[b].min);
+            if (debts[b].apr >= 0.15) {   // card-style minimum: at least 8% of balance
+              req = Math.min(debts[b].bal, Math.max(req, debts[b].bal * 0.08));
+            }
+            var p = Math.min(req, availForDebtAndSave > 0 ? req : req);
+            debts[b].bal = Math.max(0, debts[b].bal - p);
+            paidThisMonth += p;
+            availForDebtAndSave -= p;
+          }
+        }
+
+        if (!minOnly && availForDebtAndSave > 0) {
+          order.forEach(function (d) {
+            var extra = Math.max(0, Math.min(d.bal, availForDebtAndSave));
+            d.bal -= extra; paidThisMonth += extra; availForDebtAndSave -= extra;
+          });
+        }
+
+        savings += cfg.invest + availForDebtAndSave;
+
+        var totalDebtEnd = 0;
+        var ccDebtEnd = 0;
+        for (var f = 0; f < debts.length; f++) {
+          totalDebtEnd += debts[f].bal;
+          ccDebtEnd += debts[f].bal;
+          if (debts[f].bal <= 0.01 && !milestones[debts[f].id]) {
+            milestones[debts[f].id] = getMonthLabel(m - 1);
+          }
+        }
+        if (ccDebtEnd <= 0.01 && ccFreeMonth === null) {
+          ccFreeMonth = { month: m, label: getMonthLabel(m - 1) };
+        }
+
+        rows.push({
+          month: m,
+          label: getMonthLabel(m - 1),
+          income: cfg.income,
+          living: livingCost,
+          paid: paidThisMonth,
+          debtEnd: totalDebtEnd,
+          savingsEnd: savings
+        });
+      }
+
+      var endPvd = pvdTotal() + (numVal(state.income.baseSalary) * 0.15 * cfg.horizon);
+      var last = rows[rows.length - 1] || { debtEnd: 0, savingsEnd: savings };
+
+      return {
+        rows: rows,
+        totalInterest: totalInterest,
+        milestones: milestones,
+        ccFreeMonth: ccFreeMonth,
+        netWorthEnd: last.savingsEnd + endPvd - last.debtEnd
+      };
+    }
+
+    function updateSimFromInputs() {
+      var h = parseInt(document.getElementById("simHorizon").value, 10) || 24;
+      simState.income = numVal(document.getElementById("simIncome").value);
+      simState.lump = numVal(document.getElementById("simLump").value);
+      simState.shopping = numVal(document.getElementById("simShopping").value);
+      simState.social = numVal(document.getElementById("simSocial").value);
+      simState.food = numVal(document.getElementById("simFood").value);
+      simState.rent = numVal(document.getElementById("simRent").value);
+      simState.invest = numVal(document.getElementById("simInvest").value);
+      simState.horizon = h;
+      renderForecastTab();
+    }
+
+    function syncSimSliders() {
+      document.getElementById("simIncome").value = simState.income;
+      document.getElementById("simLump").value = simState.lump;
+      document.getElementById("simShopping").value = simState.shopping;
+      document.getElementById("simSocial").value = simState.social;
+      document.getElementById("simFood").value = simState.food;
+      document.getElementById("simRent").value = simState.rent;
+      document.getElementById("simInvest").value = simState.invest;
+      document.getElementById("simHorizon").value = simState.horizon;
+    }
+
+    function pullCurrentToSim() {
+      var t = calcTotals();
+      simState.income = Math.round(t.netPay);
+      simState.lump = 0;
+      simState.rent = numVal(state.fixedExpenses[0].amount);
+      simState.food = numVal(state.variableExpenses[0].amount);
+      simState.shopping = numVal(state.variableExpenses[1].amount);
+      simState.social = numVal(state.variableExpenses[2].amount);
+      simState.invest = state.investments.fundsActive ? numVal(state.investments.fundsAmount) : 0;
+      syncSimSliders();
+      renderForecastTab();
+      toast("Sliders seeded from your current tabs");
+    }
+
+    function applySimPreset(preset) {
+      var horizon = simState.horizon;
+      pullCurrentToSim();
+      simState.horizon = preset === "planA" ? 24 : horizon;
+      if (preset === "newJob") simState.income = Math.round((calcTotals().netPay + numVal(state.income.baseSalary) * 0.2 * (1 - state.income.pvdRate)));
+      syncSimSliders();
+      renderForecastTab();
+      toast("Preset applied");
+    }
+
+    function applySimToBudget() {
+      state.fixedExpenses[0].amount = simState.rent;
+      state.variableExpenses[0].amount = simState.food;
+      state.variableExpenses[1].amount = simState.shopping;
+      state.variableExpenses[2].amount = simState.social;
+      state.investments.fundsAmount = simState.invest;
+      state.investments.fundsActive = simState.invest > 0;
+      saveState();
+      renderAll();
+      toast("Applied lifestyle numbers to your Income & Cash Flow tab!");
+    }
+
+    function renderForecastTab() {
+      var elInc = document.getElementById("simIncomeVal");
+      if (!elInc) return;
+      elInc.textContent = fmtTHB(simState.income);
+      document.getElementById("simLumpVal").textContent = fmtTHB(simState.lump);
+      document.getElementById("simShoppingVal").textContent = fmtTHB(simState.shopping);
+      document.getElementById("simSocialVal").textContent = fmtTHB(simState.social);
+      document.getElementById("simFoodVal").textContent = fmtTHB(simState.food);
+      document.getElementById("simRentVal").textContent = fmtTHB(simState.rent);
+      document.getElementById("simInvestVal").textContent = fmtTHB(simState.invest) + "/mo";
+      document.getElementById("simHorizonVal").textContent = simState.horizon + " months";
+
+      var baseFixedOther = sumAmounts(state.fixedExpenses.slice(1));
+      var baseVarOther = sumAmounts(state.variableExpenses.slice(3));
+      var living = simState.rent + simState.food + simState.shopping + simState.social + baseFixedOther + baseVarOther;
+      var monthlySurplus = simState.income - living - simState.invest;
+
+      var sim = simulatePath(simState, false);
+      var minSim = simulatePath(simState, true);
+      var savedInt = Math.max(0, minSim.totalInterest - sim.totalInterest);
+
+      var sEl = document.getElementById("simSumSurplus");
+      sEl.textContent = fmtTHB(monthlySurplus, true);
+      sEl.className = "stat-value " + (monthlySurplus >= 0 ? "text-success" : "text-danger");
+
+      document.getElementById("simSumFreeDate").textContent = sim.ccFreeMonth ? sim.ccFreeMonth.label : "> " + simState.horizon + " mo";
+      document.getElementById("simSumFreeMonths").textContent = sim.ccFreeMonth ? "In " + sim.ccFreeMonth.month + " months" : "Extend horizon or add surplus";
+      document.getElementById("simSumSaved").textContent = fmtTHB(Math.round(savedInt));
+      document.getElementById("simSumNetWorth").textContent = fmtTHB(Math.round(sim.netWorthEnd));
+
+      var msWrap = document.getElementById("simMilestones");
+      var defs = state.debts.filter(function (d) { return numVal(d.balance) > 0; })
+        .map(function (d) { return { id: d.id, label: d.name + " Paid Off" }; });
+      msWrap.innerHTML = "";
+      for (var mi = 0; mi < defs.length; mi++) {
+        var hit = sim.milestones[defs[mi].id];
+        var span = document.createElement("span");
+        span.className = "badge " + (hit ? "badge-green" : "badge-slate");
+        span.textContent = defs[mi].label + ": " + (hit || "Beyond " + simState.horizon + "m");
+        msWrap.appendChild(span);
+      }
+
+      var tb = document.getElementById("simTableBody");
+      tb.innerHTML = "";
+      for (var ri = 0; ri < sim.rows.length; ri++) {
+        var row = sim.rows[ri];
+        var tr = document.createElement("tr");
+        tr.innerHTML =
+          "<td><strong>" + esc(row.label) + "</strong></td>" +
+          '<td class="text-right">' + fmtTHB(Math.round(row.income)) + "</td>" +
+          '<td class="text-right">' + fmtTHB(Math.round(row.living)) + "</td>" +
+          '<td class="text-right">' + fmtTHB(Math.round(row.paid)) + "</td>" +
+          '<td class="text-right text-danger"><strong>' + fmtTHB(Math.round(row.debtEnd)) + "</strong></td>" +
+          '<td class="text-right text-primary"><strong>' + fmtTHB(Math.round(row.savingsEnd)) + "</strong></td>";
+        tb.appendChild(tr);
+      }
+
+      drawSimChart(sim.rows);
+    }
+
+    function drawSimChart(rows) {
+      var svg = document.getElementById("simChartSvg");
+      if (!svg || rows.length === 0) return;
+      var W = 760, H = 260, padL = 64, padR = 20, padT = 18, padB = 34;
+      var maxVal = 1000;
+      for (var i = 0; i < rows.length; i++) {
+        if (rows[i].debtEnd > maxVal) maxVal = rows[i].debtEnd;
+        if (rows[i].savingsEnd > maxVal) maxVal = rows[i].savingsEnd;
+      }
+      maxVal = Math.ceil(maxVal / 4000) * 4000;
+
+      function xOf(idx) {
+        if (rows.length <= 1) return padL;
+        return padL + (idx / (rows.length - 1)) * (W - padL - padR);
+      }
+      function yOf(val) {
+        var clamped = Math.max(0, val);
+        return padT + (1 - clamped / maxVal) * (H - padT - padB);
+      }
+
+      var out = "";
+      for (var g = 0; g <= 4; g++) {
+        var gv = (maxVal / 4) * g;
+        var gy = yOf(gv);
+        out += '<line x1="' + padL + '" y1="' + gy + '" x2="' + (W - padR) + '" y2="' + gy + '" stroke="#e2e8f0" stroke-dasharray="4 4" />';
+        out += '<text x="' + (padL - 8) + '" y="' + (gy + 4) + '" text-anchor="end" font-size="11" fill="#64748b">฿' + (gv >= 10000 ? Math.round(gv / 1000) + 'k' : Math.round(gv)) + '</text>';
+      }
+
+      var debtPts = [], savPts = [];
+      for (var j = 0; j < rows.length; j++) {
+        debtPts.push(xOf(j).toFixed(1) + "," + yOf(rows[j].debtEnd).toFixed(1));
+        savPts.push(xOf(j).toFixed(1) + "," + yOf(rows[j].savingsEnd).toFixed(1));
+      }
+
+      out += '<polyline fill="none" stroke="#dc2626" stroke-width="3" stroke-linejoin="round" stroke-linecap="round" points="' + debtPts.join(" ") + '" />';
+      out += '<polyline fill="none" stroke="#0f766e" stroke-width="3" stroke-linejoin="round" stroke-linecap="round" points="' + savPts.join(" ") + '" />';
+
+      var step = Math.max(1, Math.floor(rows.length / 6));
+      for (var k = 0; k < rows.length; k += step) {
+        out += '<text x="' + xOf(k) + '" y="' + (H - 10) + '" text-anchor="middle" font-size="11" fill="#64748b">' + esc(rows[k].label.split(" ")[0]) + '</text>';
+      }
+      svg.innerHTML = out;
+    }
+
+    /* ============================================================
+       USER ACTIONS
+       ============================================================ */
+    function updateAccountBalance(id, val) {
+      var a = getAccount(id);
+      if (!a) return;
+      a.balance = val === "" ? "" : numVal(val);
+      saveState(); renderAll();
+      toast("Updated " + a.name);
+    }
+
+    function onTxTypeChange() {
+      var type = document.getElementById("txType").value;
+      var showTo = type === "transfer";
+      document.getElementById("txCategory").style.display = type === "expense" ? "inline-block" : "none";
+      document.getElementById("txArrow").style.display = showTo ? "inline" : "none";
+      document.getElementById("txToAccount").style.display = showTo ? "inline-block" : "none";
+    }
+
+    function addTransaction() {
+      var type = document.getElementById("txType").value;
+      var date = document.getElementById("txDate").value || todayISO();
+      var fromId = document.getElementById("txFromAccount").value;
+      var toId = type === "transfer" ? document.getElementById("txToAccount").value : "";
+      var note = document.getElementById("txNote").value.trim();
+      var amount = numVal(document.getElementById("txAmount").value);
+
+      if (amount <= 0) { toast("Enter a valid amount"); return; }
+      if (type === "transfer" && fromId === toId) { toast("Pick two different accounts"); return; }
+
+      var fromAcc = getAccount(fromId);
+      var toAcc = toId ? getAccount(toId) : null;
+      if (type === "expense" && fromAcc) fromAcc.balance = numVal(fromAcc.balance) - amount;
+      if (type === "income" && fromAcc) fromAcc.balance = numVal(fromAcc.balance) + amount;
+      if (type === "transfer" && fromAcc && toAcc) {
+        fromAcc.balance = numVal(fromAcc.balance) - amount;
+        toAcc.balance = numVal(toAcc.balance) + amount;
+      }
+
+      state.transactions.push({ date: date, type: type, fromId: fromId, toId: toId, note: note, amount: amount,
+        category: type === "expense" ? document.getElementById("txCategory").value : "",
+        afterFrom: fromAcc ? numVal(fromAcc.balance) : null, afterTo: toAcc ? numVal(toAcc.balance) : null });
+      document.getElementById("txNote").value = "";
+      document.getElementById("txAmount").value = "";
+      saveState(); renderAll();
+      toast("Logged " + fmtTHB(amount) + ". " + (fromAcc ? fromAcc.name + " left: " + fmtTHB(fromAcc.balance) : "") + (toAcc ? ", " + toAcc.name + ": " + fmtTHB(toAcc.balance) : ""));
+    }
+
+    function undoTransaction(index) {
+      var tx = state.transactions.splice(index, 1)[0];
+      if (!tx) return;
+      var fromAcc = getAccount(tx.fromId);
+      var toAcc = tx.toId ? getAccount(tx.toId) : null;
+      if (tx.type === "expense" && fromAcc) fromAcc.balance = numVal(fromAcc.balance) + tx.amount;
+      if (tx.type === "income" && fromAcc) fromAcc.balance = numVal(fromAcc.balance) - tx.amount;
+      if (tx.type === "transfer" && fromAcc && toAcc) {
+        fromAcc.balance = numVal(fromAcc.balance) + tx.amount;
+        toAcc.balance = numVal(toAcc.balance) - tx.amount;
+      }
+      // correct the recorded balances of later entries
+      var change = {};
+      change[tx.fromId] = tx.type === "income" ? -tx.amount : tx.amount;
+      if (tx.type === "transfer") change[tx.toId] = -tx.amount;
+      state.transactions.slice(index).forEach(function (t) {
+        if (t.afterFrom != null && change[t.fromId]) t.afterFrom += change[t.fromId];
+        if (t.afterTo != null && change[t.toId]) t.afterTo += change[t.toId];
+      });
+      saveState(); renderAll();
+      toast("Transaction undone & balance restored");
+    }
+
+    function updateIncomeField(key, val) {
+      state.income[key] = Math.max(0, numVal(val));
+      saveState(); renderAll();
+    }
+
+    function updateExpense(group, idx, val) {
+      var list = group === "fixed" ? state.fixedExpenses : state.variableExpenses;
+      if (list[idx]) list[idx].amount = Math.max(0, numVal(val));
+      saveState(); renderAll();
+    }
+
+    function setStrategy(s) {
+      state.strategy = s;
+      saveState(); renderDebtsTab();
+    }
+
+    function updateDebtBalance(id, val) {
+      for (var i = 0; i < state.debts.length; i++) {
+        if (state.debts[i].id !== id) continue;
+        var dd = state.debts[i];
+        dd.balance = Math.max(0, numVal(val));
+        if (dd.balance > numVal(dd.original)) dd.original = dd.balance;
+      }
+      saveState(); renderAll();
+    }
+
+    function openPayModal(id) {
+      activePayDebtId = id;
+      var d = null;
+      for (var i = 0; i < state.debts.length; i++) if (state.debts[i].id === id) d = state.debts[i];
+      if (!d) return;
+      populateAccountSelects();
+      document.getElementById("payModalTitle").textContent = "Log Payment — " + d.name;
+      document.getElementById("payAmount").value = Math.min(numVal(d.min), numVal(d.balance));
+      document.getElementById("payAccount").value = "";
+      document.getElementById("payDate").value = todayISO();
+      document.getElementById("payNote").value = "";
+      document.getElementById("payModal").classList.add("open");
+    }
+
+    function closePayModal() {
+      activePayDebtId = null;
+      document.getElementById("payModal").classList.remove("open");
+    }
+
+    function confirmDebtPayment() {
+      var d = null;
+      for (var i = 0; i < state.debts.length; i++) if (state.debts[i].id === activePayDebtId) d = state.debts[i];
+      var amt = numVal(document.getElementById("payAmount").value);
+      var accId = document.getElementById("payAccount").value;
+      var date = document.getElementById("payDate").value || todayISO();
+      var note = document.getElementById("payNote").value.trim();
+      if (!d || amt <= 0) { toast("Enter a valid payment amount"); return; }
+
+      d.balance = Math.max(0, numVal(d.balance) - amt);
+      var accNote = note;
+      if (accId) {
+        var acc = getAccount(accId);
+        if (acc) {
+          acc.balance = numVal(acc.balance) - amt;
+          accNote = (note ? note + " • " : "") + "from " + acc.name;
+        }
+      }
+      state.debtHistory.push({ date: date, debtName: d.name, amount: amt, note: accNote });
+      closePayModal();
+      saveState(); renderAll();
+      toast("Paid " + fmtTHB(amt) + " toward " + d.name);
+    }
+
+    function clearDebtHistory() {
+      state.debtHistory = [];
+      saveState(); renderDebtsTab();
+      toast("Debt history cleared");
+    }
+
+    function updatePvdPrior(val) {
+      state.investments.pvdPrior = Math.max(0, numVal(val));
+      saveState(); renderInvestmentsTab();
+    }
+
+    function updateFundsAmount(val) {
+      state.investments.fundsAmount = Math.max(0, numVal(val));
+      saveState(); renderAll();
+    }
+
+    function setFundsActive(isActive) {
+      state.investments.fundsActive = isActive;
+      saveState(); renderAll();
+    }
+
+    function pvdTotal() {
+      return state.pvdLog.reduce(function (n, p) { return p.month >= "2027-01" ? n + p.emp + p.co : n; },
+        numVal(state.investments.pvdYtdEmp) + numVal(state.investments.pvdYtdCo) + numVal(state.investments.pvdPrior));
+    }
+    function code(v) { return String(v || "").trim().toUpperCase(); }
+    function $(id) { return document.getElementById(id); }
+    function fundList() {
+      var seen = {};
+      state.fundTx.forEach(function (t) { seen[t.fund] = 1; if (t.to) seen[t.to] = 1; });
+      return Object.keys(seen).sort();
+    }
+    function addFundTx() {
+      var type = $("fType").value, fund = code($("fName").value), to = type === "transfer" ? code($("fTo").value) : "", amt = numVal($("fAmount").value);
+      if (!fund || amt <= 0 || (type === "transfer" && (!to || to === fund))) { toast("Enter fund code(s) and an amount"); return; }
+      state.fundTx.push({ date: $("fDate").value || todayISO(), type: type, fund: fund, to: to, amount: amt });
+      $("fAmount").value = ""; saveState(); renderInvestmentsTab(); toast("Fund transaction logged");
+    }
+    function removeFundTx(i) { state.fundTx.splice(i, 1); saveState(); renderInvestmentsTab(); }
+    function addPvd() {
+      var m = $("pvdMonth").value, e = numVal($("pvdEmp").value), c = numVal($("pvdCo").value);
+      if (!m || e + c <= 0) { toast("Pick a month and enter an amount"); return; }
+      if (state.pvdLog.some(function (p) { return p.month === m; })) { toast("That month is already logged"); return; }
+      state.pvdLog.push({ month: m, emp: e, co: c });
+      state.pvdLog.sort(function (a, b) { return a.month < b.month ? -1 : 1; });
+      $("pvdCo").value = ""; saveState(); renderAll(); toast("PVD logged");
+    }
+    function removePvd(i) { state.pvdLog.splice(i, 1); saveState(); renderAll(); }
+    function renderFunds() {
+      var net = {}, funds = fundList();
+      if (!$("fDate").value) $("fDate").value = todayISO();
+      if (!$("pvdMonth").value) $("pvdMonth").value = todayISO().slice(0, 7);
+      if (!$("pvdEmp").value) $("pvdEmp").value = calcTotals().pvd;
+      var rows = state.fundTx.map(function (t, i) { return { t: t, i: i }; }).sort(function (a, b) { return a.t.date < b.t.date ? 1 : -1; });
+      state.fundTx.forEach(function (t) {
+        net[t.fund] = (net[t.fund] || 0) + (t.type === "buy" ? t.amount : -t.amount);
+        if (t.to) net[t.to] = (net[t.to] || 0) + t.amount;
+      });
+      $("fundTxBody").innerHTML = rows.map(function (r) {
+        return "<tr><td>" + esc(r.t.date) + "</td><td>" + esc(r.t.type) + "</td><td>" + esc(r.t.fund + (r.t.to ? " → " + r.t.to : "")) +
+          '</td><td class="text-right"><strong>' + fmtTHB(r.t.amount) + '</strong></td><td class="text-right"><button type="button" class="btn-sm btn-danger" onclick="confirmClick(this, function(){removeFundTx(' + r.i + ')})">Delete</button></td></tr>';
+      }).join("") || '<tr><td colspan="5" class="line-note">No fund transactions yet.</td></tr>';
+      $("fundTotals").innerHTML = funds.map(function (f) { return '<span class="badge badge-slate">' + esc(f) + " net money in: " + fmtTHB(net[f] || 0) + "</span>"; }).join("");
+      $("fundNames").innerHTML = funds.map(function (f) { return '<option value="' + esc(f) + '">'; }).join("");
+      $("pvdBody").innerHTML = state.pvdLog.map(function (p, i) {
+        return "<tr><td>" + esc(p.month) + '</td><td class="text-right">' + fmtTHB(p.emp) + '</td><td class="text-right">' + fmtTHB(p.co) + '</td><td class="text-right"><strong>' + fmtTHB(p.emp + p.co) +
+          '</strong></td><td class="text-right"><button type="button" class="btn-sm btn-danger" onclick="confirmClick(this, function(){removePvd(' + i + ')})">Delete</button></td></tr>';
+      }).join("") || '<tr><td colspan="5" class="line-note">No months logged yet.</td></tr>';
+    }
+
+    function updatePvdYtd(key, val) { state.investments[key] = Math.max(0, numVal(val)); saveState(); renderAll(); }
+    function renameExpense(group, i, val) {
+      var list = group === "fixed" ? state.fixedExpenses : state.variableExpenses;
+      if (list[i] && val.trim()) list[i].label = val.trim();
+      saveState(); renderAll();
+    }
+    function setDebt(id, key, val) {
+      state.debts.forEach(function (d) {
+        if (d.id !== id) return;
+        if (key === "name") d.name = val.trim() || d.name;
+        else d[key] = Math.max(0, numVal(val));
+      });
+      saveState(); renderAll();
+    }
+
+    function toggleDueCheck(id, checked) {
+      state.dueChecks[id] = checked;
+      saveState(); renderDueDatesTab();
+    }
+
+    function resetCycleChecks() {
+      state.dueChecks = {};
+      saveState(); renderDueDatesTab();
+      toast("Cycle checkboxes reset");
+    }
+
+    function confirmClick(btn, action) {
+      if (btn.dataset.armed) { delete btn.dataset.armed; btn.textContent = btn.dataset.label; action(); return; }
+      btn.dataset.armed = "1"; btn.dataset.label = btn.textContent; btn.textContent = "Tap again to confirm";
+      setTimeout(function () { if (btn.dataset.armed) { delete btn.dataset.armed; btn.textContent = btn.dataset.label; } }, 4000);
+    }
+    function renameAccount(id, val) {
+      var a = getAccount(id);
+      if (a && val.trim()) a.name = val.trim();
+      saveState(); renderAll();
+    }
+    function resetAllDefaults() {
+      state = getDefaultState();
+      saveState(); renderAll();
+      toast("Reset to default numbers");
+    }
+
+    /* ============================================================
+       INIT ON DOMContentLoaded (Safe try/catch)
+       ============================================================ */
+    document.addEventListener("DOMContentLoaded", function () {
+      try {
+        switchTab("cash");
+        pullCurrentToSim();
+        renderAll();
+        pullSync();
+        document.addEventListener("visibilitychange", function () { if (!document.hidden) pullSync(); });
+        window.addEventListener("online", pullSync);
+        try { window.localStorage.setItem("thb_test", "1"); window.localStorage.removeItem("thb_test"); }
+        catch (e) { toast("This browser is blocking saving."); }
+      } catch (e) {
+        console.error("Init error:", e);
+      }
+    });
+  </script>
+</body>
+</html>
